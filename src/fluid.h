@@ -5,9 +5,9 @@
 
 struct FluidParams
 {
-    int N = 256;  // fallback height for older constructor paths
-    int nx = 64;  // 0 => use N
-    int ny = 256; // 0 => use N
+    int N = 2048;  // fallback height for older constructor paths
+    int nx = 512;  // 0 => use N
+    int ny = 2048; // 0 => use N
     float dt = 0.00625f;
     float visc = 0.002f; // physical viscosity, Re = U * D / nu = 300
     float diff = 0.0f;  // dye diffusion (often 0 for crisp filaments)
@@ -34,6 +34,7 @@ struct FluidParams
     int karman_perturb_mode = 3;
     float karman_drive = 0.0f;
     float karman_wake_seed = 0.0f;
+    float karman_wake_seed_duration = 12.0f;
     float karman_inlet_width = 0.35f; // physical dye half-width around cylinder center x
     float karman_splitter_strength = 0.0f;
     float karman_vorticity_confinement = 0.0f;
@@ -85,6 +86,9 @@ private:
     mutable size_t d_rgba_size;
     mutable float *d_omega;
     mutable size_t d_omega_size;
+    float *d_reduce_a;
+    float *d_reduce_b;
+    size_t d_reduce_size;
 
     // pinned host memory for faster transfers
     mutable uint8_t *h_rgba_pinned;

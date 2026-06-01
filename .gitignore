@@ -3,7 +3,10 @@ cmake-build-*/
 outputs/
 _archive_local/
 .local-cuda/
+.local-cuda
 .local-debs/
+.toolchain-debs/
+.local-gcc-12/
 .venv-cuda/
 
 .vscode/

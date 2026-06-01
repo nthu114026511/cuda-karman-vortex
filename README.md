@@ -5,8 +5,8 @@
 ## 預設場景
 
 - Domain: `x ∈ [-1.2, 1.2]`, `y ∈ [-8.0, 1.2]`
-- Grid: `nx = 64`, `ny = 256`, cell-centered
-- Time: `dt = 0.00625`, `steps = 6400`, `T = 40.0`
+- Grid: `nx = 512`, `ny = 2048`, cell-centered（4090 導向預設；可用環境變數降規）
+- Time: `T = 24.0`; `dt` 會依 `KARMAN_MAX_CFL=0.28` 自動下修，高解析度預設約 `0.000839`。若要看更長的尾流演化，可用 `KARMAN_T=40`
 - Inflow: top full-width `u = 0`, `v = -1.5`
 - Outflow: bottom zero-gradient
 - Side walls: slip wall
@@ -14,12 +14,15 @@
 - Viscosity: `nu = 0.002`
 - Reynolds number: `Re = U * D / nu = 1.5 * 0.4 / 0.002 = 300`
 - Dye source: top two rows, `|x| <= 0.35`
+- Wake seed: 圓柱後方的小型確定性擾動，預設 `KARMAN_WAKE_SEED=0.02`，避免高解析度尾流鎖在完全對稱狀態
 
 ## 預覽
 
 ![Density snapshots](media/karman_density_snapshots.png)
 
 ![Vorticity snapshots](media/karman_vorticity_snapshots.png)
+
+預設執行也會輸出 `karman_vortex_street_snapshots.png`，用紅/藍渦量核心疊在淡密度場上，作為主要 Karman vortex street 呈現。
 
 動畫預覽：
 
@@ -56,26 +59,50 @@ build/fluid
 
 ## Run
 
-直接跑完整 T=40 模擬：
+直接跑預設垂直 Karman street 展示：
 
 ```bash
 ./build/fluid
 ```
 
-預設輸出到 `outputs/`：
+如果只是 smoke test，可先降到舊展示解析度：
 
-- `outputs/karman_density.png`
-- `outputs/karman_density_snapshots.png`
-- `outputs/karman_vorticity.png`
-- `outputs/karman_vorticity_snapshots.png`
+```bash
+KARMAN_NX=64 KARMAN_NY=256 KARMAN_STEPS=400 ./build/fluid
+```
+
+預設輸出到 `outputs/<時間>_<解析度>/`，避免不同 run 或不同解析度互相覆蓋。例如：
+
+```text
+outputs/20260601_123045_512x2048/
+├── karman_density.png
+├── karman_density_snapshots.png
+├── karman_vorticity.png
+├── karman_vorticity_snapshots.png
+├── karman_vortex_street.png
+└── karman_vortex_street_snapshots.png
+```
+
+如果改跑 `KARMAN_NX=64 KARMAN_NY=256`，資料夾會以 `_64x256` 結尾。
 
 常用覆寫：
 
 ```bash
-KARMAN_STEPS=400 KARMAN_OUT_DIR=/tmp/karman_smoke ./build/fluid
+KARMAN_NX=1024 KARMAN_NY=4096 ./build/fluid
+KARMAN_RE=300 ./build/fluid
+KARMAN_RE=240 ./build/fluid
+KARMAN_T=16 ./build/fluid
+KARMAN_T=40 ./build/fluid
+KARMAN_MAX_CFL=0.20 ./build/fluid
+KARMAN_DT=0.00075 KARMAN_T=16 ./build/fluid
+KARMAN_WAKE_SEED=0 ./build/fluid
+KARMAN_NX=64 KARMAN_NY=256 KARMAN_STEPS=400 KARMAN_OUT_DIR=/tmp/karman_smoke ./build/fluid
+KARMAN_ITERS=48 ./build/fluid
 KARMAN_OUT_DIR=outputs_full ./build/fluid
 KARMAN_OMEGA_SCALE=0.18 ./build/fluid
 ```
+
+效能註記： pressure projection 的 RHS mean correction 已在 GPU 上做 reduction，不再每步把 divergence buffer 複製回 CPU。這對 `512x2048` 以上解析度特別重要。
 
 ## 產生 GIF
 

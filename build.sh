@@ -8,6 +8,13 @@ if [[ -x "$ROOT/.local-cuda/usr/lib/nvidia-cuda-toolkit/bin/nvcc" ]]; then
     export PATH="$ROOT/.local-cuda/usr/lib/nvidia-cuda-toolkit/bin:$ROOT/.local-cuda/usr/bin:$PATH"
 fi
 
+LOCAL_GCC12_BIN="$ROOT/.local-gcc-12/usr/bin"
+if [[ -x "$LOCAL_GCC12_BIN/gcc-12" && -x "$LOCAL_GCC12_BIN/g++-12" ]]; then
+    export PATH="$LOCAL_GCC12_BIN:$PATH"
+    HOST_CC="${HOST_CC:-$LOCAL_GCC12_BIN/gcc-12}"
+    HOST_CXX="${HOST_CXX:-$LOCAL_GCC12_BIN/g++-12}"
+fi
+
 BUILD_DIR="${BUILD_DIR:-build}"
 BUILD_TYPE="${BUILD_TYPE:-Release}"
 TARGET="${TARGET:-fluid}"

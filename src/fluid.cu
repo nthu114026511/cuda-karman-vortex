@@ -76,6 +76,7 @@ void cleanup_profiling() {}
 #endif
 
 #define BLOCK_SIZE 16
+#define REDUCE_BLOCK_SIZE 256
 
 __device__ inline int IX(int i, int j, int pitch)
 {
@@ -102,7 +103,7 @@ __global__ void add_source_kernel(float *x, const float *s, float dt, int size)
 /**
  * @brief kernel to set boundary conditions
  */
-__global__ void set_bnd_edges_kernel(int b, float *x, int nx, int ny, int pitch)
+__global__ void set_bnd_kernel(int b, float *x, int nx, int ny, int pitch)
 {
     int k = blockIdx.x * blockDim.x + threadIdx.x + 1;
     if (k <= ny)
@@ -115,14 +116,17 @@ __global__ void set_bnd_edges_kernel(int b, float *x, int nx, int ny, int pitch)
         x[IX(k, 0, pitch)] = (b == 2) ? -x[IX(k, 1, pitch)] : x[IX(k, 1, pitch)];
         x[IX(k, ny + 1, pitch)] = (b == 2) ? -x[IX(k, ny, pitch)] : x[IX(k, ny, pitch)];
     }
-}
 
-__global__ void set_bnd_corners_kernel(float *x, int nx, int ny, int pitch)
-{
-    x[IX(0, 0, pitch)] = 0.5f * (x[IX(1, 0, pitch)] + x[IX(0, 1, pitch)]);
-    x[IX(0, ny + 1, pitch)] = 0.5f * (x[IX(1, ny + 1, pitch)] + x[IX(0, ny, pitch)]);
-    x[IX(nx + 1, 0, pitch)] = 0.5f * (x[IX(nx, 0, pitch)] + x[IX(nx + 1, 1, pitch)]);
-    x[IX(nx + 1, ny + 1, pitch)] = 0.5f * (x[IX(nx, ny + 1, pitch)] + x[IX(nx + 1, ny, pitch)]);
+    if (blockIdx.x == 0 && threadIdx.x == 0)
+    {
+        float sx = (b == 1) ? -1.0f : 1.0f;
+        float sy = (b == 2) ? -1.0f : 1.0f;
+        float cornerScale = 0.5f * (sx + sy);
+        x[IX(0, 0, pitch)] = cornerScale * x[IX(1, 1, pitch)];
+        x[IX(0, ny + 1, pitch)] = cornerScale * x[IX(1, ny, pitch)];
+        x[IX(nx + 1, 0, pitch)] = cornerScale * x[IX(nx, 1, pitch)];
+        x[IX(nx + 1, ny + 1, pitch)] = cornerScale * x[IX(nx, ny, pitch)];
+    }
 }
 
 /**
@@ -207,13 +211,63 @@ __global__ void project_divergence_kernel(float *rhs, float *p,
     }
 }
 
-__global__ void subtract_interior_constant_kernel(float *x, float value, int nx, int ny, int pitch)
+__global__ void reduce_interior_sum_kernel(const float *x, float *partial,
+                                           int nx, int ny, int pitch, int totalCells)
+{
+    __shared__ float local[REDUCE_BLOCK_SIZE];
+    int tid = threadIdx.x;
+    int cell = blockIdx.x * blockDim.x + tid;
+    float sum = 0.0f;
+
+    if (cell < totalCells)
+    {
+        int i = cell % nx + 1;
+        int j = cell / nx + 1;
+        if (j <= ny)
+            sum = x[IX(i, j, pitch)];
+    }
+
+    local[tid] = sum;
+    __syncthreads();
+
+    for (int offset = REDUCE_BLOCK_SIZE / 2; offset > 0; offset >>= 1)
+    {
+        if (tid < offset)
+            local[tid] += local[tid + offset];
+        __syncthreads();
+    }
+
+    if (tid == 0)
+        partial[blockIdx.x] = local[0];
+}
+
+__global__ void reduce_array_sum_kernel(const float *x, float *partial, int count)
+{
+    __shared__ float local[REDUCE_BLOCK_SIZE];
+    int tid = threadIdx.x;
+    int idx = blockIdx.x * blockDim.x + tid;
+    local[tid] = idx < count ? x[idx] : 0.0f;
+    __syncthreads();
+
+    for (int offset = REDUCE_BLOCK_SIZE / 2; offset > 0; offset >>= 1)
+    {
+        if (tid < offset)
+            local[tid] += local[tid + offset];
+        __syncthreads();
+    }
+
+    if (tid == 0)
+        partial[blockIdx.x] = local[0];
+}
+
+__global__ void subtract_interior_mean_kernel(float *x, const float *sum, float invCount,
+                                             int nx, int ny, int pitch)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x + 1;
     int j = blockIdx.y * blockDim.y + threadIdx.y + 1;
 
     if (i <= nx && j <= ny)
-        x[IX(i, j, pitch)] -= value;
+        x[IX(i, j, pitch)] -= sum[0] * invCount;
 }
 
 __global__ void poisson_neumann_kernel(float *p, const float *rhs,
@@ -461,6 +515,48 @@ __global__ void karman_reset_perturb_kernel(float *u, float *v,
     (void)v;
 }
 
+__global__ void karman_wake_seed_kernel(float *u, float *v,
+                                        int nx, int ny, int pitch,
+                                        float U,
+                                        float cx, float cy, float radius,
+                                        float strength,
+                                        float time, float dt, float duration,
+                                        float xmin, float xmax,
+                                        float ymin, float ymax)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x + 1;
+    int j = blockIdx.y * blockDim.y + threadIdx.y + 1;
+
+    if (i > nx || j > ny || strength <= 0.0f)
+        return;
+    if (duration > 0.0f && time > duration)
+        return;
+
+    float x = phys_x(i, nx, xmin, xmax);
+    float y = phys_y(j, ny, ymin, ymax);
+    float ox = x - cx;
+    float oy = y - cy;
+    if (ox * ox + oy * oy <= radius * radius)
+        return;
+
+    float lateral = ox / fmaxf(radius, 1.0e-6f);
+    float downstream = (cy - y) / fmaxf(radius, 1.0e-6f);
+    if (downstream < -0.25f || downstream > 7.0f || fabsf(lateral) > 3.5f)
+        return;
+
+    float streamWindow = expf(-0.5f * (downstream - 1.55f) * (downstream - 1.55f) / (1.25f * 1.25f));
+    float crossWindow = expf(-0.5f * lateral * lateral / (1.65f * 1.65f));
+    float fade = duration > 0.0f ? fmaxf(0.0f, 1.0f - time / duration) : 1.0f;
+    float frequency = 0.21f * fabsf(U) / fmaxf(2.0f * radius, 1.0e-6f);
+    float phase = 6.28318530717958647692f * frequency * time + 0.45f * lateral;
+    float accel = strength * U * fabsf(U) / fmaxf(radius, 1.0e-6f);
+    float kick = dt * accel * streamWindow * crossWindow * fade;
+
+    int idx = IX(i, j, pitch);
+    u[idx] += kick * sinf(phase);
+    v[idx] += 0.18f * kick * lateral * cosf(phase);
+}
+
 /**
  * @brief kernel to convert dye to RGBA
  */
@@ -621,6 +717,7 @@ Fluid2D::Fluid2D(int nx, int ny) : mNx(nx), mNy(ny), mPitch(nx + 2), mSize((nx +
                                    mFrame(0),
                                    d_rgba(nullptr), d_rgba_size(0),
                                    d_omega(nullptr), d_omega_size(0),
+                                   d_reduce_a(nullptr), d_reduce_b(nullptr), d_reduce_size(0),
                                    h_rgba_pinned(nullptr), h_rgba_pinned_size(0),
                                    h_omega_pinned(nullptr), h_omega_pinned_size(0)
 {
@@ -646,6 +743,10 @@ Fluid2D::Fluid2D(int nx, int ny) : mNx(nx), mNy(ny), mPitch(nx + 2), mSize((nx +
     CUDA_CHECK(cudaMalloc(&d_r0, mSize * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_g0, mSize * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_b0, mSize * sizeof(float)));
+
+    d_reduce_size = std::max<size_t>(1, ((size_t)mNx * (size_t)mNy + REDUCE_BLOCK_SIZE - 1) / REDUCE_BLOCK_SIZE);
+    CUDA_CHECK(cudaMalloc(&d_reduce_a, d_reduce_size * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_reduce_b, d_reduce_size * sizeof(float)));
 
     // init to 0, async
     CUDA_CHECK(cudaMemsetAsync(d_u, 0, mSize * sizeof(float)));
@@ -706,6 +807,18 @@ Fluid2D::~Fluid2D()
             fprintf(stderr, "cudaFree(d_omega) failed: %s\n", cudaGetErrorString(err));
     }
 
+    if (d_reduce_a)
+    {
+        if ((err = cudaFree(d_reduce_a)) != cudaSuccess)
+            fprintf(stderr, "cudaFree(d_reduce_a) failed: %s\n", cudaGetErrorString(err));
+    }
+
+    if (d_reduce_b)
+    {
+        if ((err = cudaFree(d_reduce_b)) != cudaSuccess)
+            fprintf(stderr, "cudaFree(d_reduce_b) failed: %s\n", cudaGetErrorString(err));
+    }
+
     if (h_rgba_pinned)
     {
         if ((err = cudaFreeHost(h_rgba_pinned)) != cudaSuccess)
@@ -752,8 +865,7 @@ void Fluid2D::set_bnd(int b, float *x)
 {
     int blockSize = 256;
     int gridSize = (std::max(mNx, mNy) + blockSize - 1) / blockSize;
-    set_bnd_edges_kernel<<<gridSize, blockSize>>>(b, x, mNx, mNy, mPitch);
-    set_bnd_corners_kernel<<<1, 1>>>(x, mNx, mNy, mPitch);
+    set_bnd_kernel<<<gridSize, blockSize>>>(b, x, mNx, mNy, mPitch);
 }
 
 void Fluid2D::lin_solve(int b, float *x, const float *x0, float a, float c, int iters)
@@ -810,16 +922,24 @@ void Fluid2D::project(float *u, float *v, float *p, float *div, int iters, float
                    (project_divergence_kernel<<<gridSize, blockSize>>>(div, p, u, v, mNx, mNy, mPitch, invDx, invDy, invDt)));
 
     // Neumann pressure projection is solvable only if the RHS has zero mean.
-    // The top inflow / bottom outflow channel can create a small net RHS, so
-    // match the Python reference by removing the interior mean before solving.
-    std::vector<float> rhsHost((size_t)mSize);
-    CUDA_CHECK(cudaMemcpy(rhsHost.data(), div, (size_t)mSize * sizeof(float), cudaMemcpyDeviceToHost));
-    double rhsSum = 0.0;
-    for (int j = 1; j <= mNy; ++j)
-        for (int i = 1; i <= mNx; ++i)
-            rhsSum += rhsHost[(size_t)i + (size_t)mPitch * (size_t)j];
-    float rhsMean = (float)(rhsSum / std::max(1, mNx * mNy));
-    subtract_interior_constant_kernel<<<gridSize, blockSize>>>(div, rhsMean, mNx, mNy, mPitch);
+    // Keep that correction on the GPU; host readback here stalls high-res runs.
+    int totalCells = std::max(1, mNx * mNy);
+    int reduceCount = (totalCells + REDUCE_BLOCK_SIZE - 1) / REDUCE_BLOCK_SIZE;
+    reduce_interior_sum_kernel<<<reduceCount, REDUCE_BLOCK_SIZE>>>(
+        div, d_reduce_a, mNx, mNy, mPitch, totalCells);
+
+    float *reduceIn = d_reduce_a;
+    float *reduceOut = d_reduce_b;
+    while (reduceCount > 1)
+    {
+        int nextCount = (reduceCount + REDUCE_BLOCK_SIZE - 1) / REDUCE_BLOCK_SIZE;
+        reduce_array_sum_kernel<<<nextCount, REDUCE_BLOCK_SIZE>>>(reduceIn, reduceOut, reduceCount);
+        std::swap(reduceIn, reduceOut);
+        reduceCount = nextCount;
+    }
+
+    subtract_interior_mean_kernel<<<gridSize, blockSize>>>(
+        div, reduceIn, 1.0f / (float)totalCells, mNx, mNy, mPitch);
 
     set_bnd(0, div);
     set_bnd(0, p);
@@ -989,6 +1109,27 @@ void Fluid2D::step(const FluidParams &p)
                 p.karman_radius,
                 p.karman_perturb,
                 p.karman_perturb_mode,
+                p.domain_xmin,
+                p.domain_xmax,
+                p.domain_ymin,
+                p.domain_ymax);
+        }
+
+        if (p.karman_wake_seed > 0.0f)
+        {
+            karman_wake_seed_kernel<<<gridSize, blockSize>>>(
+                d_u, d_v,
+                mNx,
+                mNy,
+                mPitch,
+                p.karman_U,
+                p.karman_cx,
+                p.karman_cy,
+                p.karman_radius,
+                p.karman_wake_seed,
+                (float)mFrame * p.dt,
+                p.dt,
+                p.karman_wake_seed_duration,
                 p.domain_xmin,
                 p.domain_xmax,
                 p.domain_ymin,

@@ -8,6 +8,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <ctime>
 #include <vector>
 
 #include "fluid.h"
@@ -38,6 +39,11 @@ static bool envBool(const char *name, bool fallback)
     return value ? std::atoi(value) != 0 : fallback;
 }
 
+static bool envPresent(const char *name)
+{
+    return std::getenv(name) != nullptr;
+}
+
 static std::string envString(const char *name, const std::string &fallback)
 {
     const char *value = std::getenv(name);
@@ -64,18 +70,51 @@ static float domainHeight(const FluidParams &p)
     return p.domain_ymax - p.domain_ymin;
 }
 
+static std::string resolutionTag(const FluidParams &p)
+{
+    return std::to_string(fluidWidth(p)) + "x" + std::to_string(fluidHeight(p));
+}
+
+static std::string runFolderName(const FluidParams &p)
+{
+    auto now = std::chrono::system_clock::now();
+    std::time_t t = std::chrono::system_clock::to_time_t(now);
+    std::tm tm{};
+    localtime_r(&t, &tm);
+
+    char stamp[32];
+    std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &tm);
+    return std::string(stamp) + "_" + resolutionTag(p);
+}
+
 static float reynoldsNumber(const FluidParams &p)
 {
     float d = 2.0f * p.karman_radius;
     return p.visc > 0.0f ? p.karman_U * d / p.visc : 0.0f;
 }
 
+static float advectiveCfl(const FluidParams &p)
+{
+    float dx = domainWidth(p) / (float)std::max(1, fluidWidth(p));
+    float dy = domainHeight(p) / (float)std::max(1, fluidHeight(p));
+    float speed = std::max(std::abs(p.karman_U), 1.0e-6f);
+    return p.dt * speed / std::max(std::min(dx, dy), 1.0e-6f);
+}
+
+static float cflLimitedDt(const FluidParams &p, float maxCfl)
+{
+    float dx = domainWidth(p) / (float)std::max(1, fluidWidth(p));
+    float dy = domainHeight(p) / (float)std::max(1, fluidHeight(p));
+    float speed = std::max(std::abs(p.karman_U), 1.0e-6f);
+    return maxCfl * std::min(dx, dy) / speed;
+}
+
 static FluidParams makeKarmanParams()
 {
     FluidParams p;
-    p.N = 256;
-    p.nx = 64;
-    p.ny = 256;
+    p.N = 2048;
+    p.nx = 512;
+    p.ny = 2048;
     p.dt = 0.00625f;
     p.visc = 0.002f;
     p.diff = 0.0f;
@@ -95,7 +134,8 @@ static FluidParams makeKarmanParams()
     p.karman_perturb = 0.03f;
     p.karman_perturb_mode = 3;
     p.karman_drive = 0.0f;
-    p.karman_wake_seed = 0.0f;
+    p.karman_wake_seed = 0.02f;
+    p.karman_wake_seed_duration = 12.0f;
     p.karman_inlet_width = 0.35f;
     p.karman_splitter_strength = 0.0f;
     p.karman_vorticity_confinement = 0.0f;
@@ -337,6 +377,74 @@ static void renderSnapshotPanel(const std::vector<std::uint8_t> &src,
     drawCylinderOverlay(dst, dstW, dstH, ox, oy, panelW, panelH, p);
 }
 
+
+static std::vector<std::uint8_t> makeVortexStreetRGBA(const KarmanSnapshot &snap)
+{
+    std::vector<std::uint8_t> out(snap.density.size(), 255);
+    size_t pixels = snap.density.size() / 4;
+    for (size_t p = 0; p < pixels; ++p)
+    {
+        size_t i = p * 4;
+        float dye = (float)snap.density[i] / 255.0f;
+        float vr = (float)snap.vorticity[i + 0] / 255.0f;
+        float vg = (float)snap.vorticity[i + 1] / 255.0f;
+        float vb = (float)snap.vorticity[i + 2] / 255.0f;
+
+        float pos = std::max(0.0f, vr - std::max(vg, vb));
+        float neg = std::max(0.0f, vb - std::max(vr, vg));
+        float mag = std::max(pos, neg);
+
+        float base = 0.04f + 0.34f * std::pow(std::max(dye, 0.0f), 0.75f);
+        float r = base;
+        float g = base;
+        float b = base;
+
+        if (mag > 0.015f)
+        {
+            float a = std::pow(std::min(1.0f, (mag - 0.015f) / 0.62f), 0.65f);
+            float tr = pos >= neg ? 1.0f : 0.04f;
+            float tg = pos >= neg ? 0.18f : 0.42f;
+            float tb = pos >= neg ? 0.04f : 1.0f;
+            r = (1.0f - a) * r + a * tr;
+            g = (1.0f - a) * g + a * tg;
+            b = (1.0f - a) * b + a * tb;
+        }
+
+        out[i + 0] = (std::uint8_t)std::round(std::min(1.0f, std::max(0.0f, r)) * 255.0f);
+        out[i + 1] = (std::uint8_t)std::round(std::min(1.0f, std::max(0.0f, g)) * 255.0f);
+        out[i + 2] = (std::uint8_t)std::round(std::min(1.0f, std::max(0.0f, b)) * 255.0f);
+        out[i + 3] = 255;
+    }
+    return out;
+}
+
+static std::vector<std::uint8_t> composeVortexStreetSnapshots(const std::vector<KarmanSnapshot> &snaps,
+                                                              const FluidParams &p,
+                                                              int cols,
+                                                              int panelH,
+                                                              int gutter,
+                                                              int &outW,
+                                                              int &outH)
+{
+    cols = std::max(1, std::min(cols, (int)snaps.size()));
+    int panelW = std::max(1, (int)std::round((double)panelH * (double)domainWidth(p) / (double)domainHeight(p)));
+    int rows = (int)((snaps.size() + (size_t)cols - 1) / (size_t)cols);
+    outW = cols * panelW + (cols + 1) * gutter;
+    outH = rows * panelH + (rows + 1) * gutter;
+    std::vector<std::uint8_t> out((size_t)outW * outH * 4, 255);
+
+    for (size_t n = 0; n < snaps.size(); ++n)
+    {
+        int col = (int)n % cols;
+        int row = (int)n / cols;
+        int x = gutter + col * (panelW + gutter);
+        int y = gutter + row * (panelH + gutter);
+        std::vector<std::uint8_t> src = makeVortexStreetRGBA(snaps[n]);
+        renderSnapshotPanel(src, fluidWidth(p), fluidHeight(p), p, out, outW, outH, x, y, panelW, panelH);
+    }
+    return out;
+}
+
 static std::vector<std::uint8_t> composeSnapshots(const std::vector<KarmanSnapshot> &snaps,
                                                   const FluidParams &p,
                                                   bool vorticity,
@@ -386,11 +494,17 @@ static void writeKarmanPNGs(const std::vector<KarmanSnapshot> &snapshots,
     auto vorticityPair = composeSnapshots(endpoints, p, true, 2, panelH, gutter, w, h);
     writePNG((outDir / "karman_vorticity.png").string(), vorticityPair, w, h);
 
+    auto vortexPair = composeVortexStreetSnapshots(endpoints, p, 2, panelH, gutter, w, h);
+    writePNG((outDir / "karman_vortex_street.png").string(), vortexPair, w, h);
+
     auto densityGrid = composeSnapshots(snapshots, p, false, 3, panelH, gutter, w, h);
     writePNG((outDir / "karman_density_snapshots.png").string(), densityGrid, w, h);
 
     auto vorticityGrid = composeSnapshots(snapshots, p, true, 3, panelH, gutter, w, h);
     writePNG((outDir / "karman_vorticity_snapshots.png").string(), vorticityGrid, w, h);
+
+    auto vortexGrid = composeVortexStreetSnapshots(snapshots, p, 3, panelH, gutter, w, h);
+    writePNG((outDir / "karman_vortex_street_snapshots.png").string(), vortexGrid, w, h);
 }
 
 static std::vector<int> snapshotStepsForRun(int totalSteps, float dt)
@@ -407,8 +521,29 @@ static std::vector<int> snapshotStepsForRun(int totalSteps, float dt)
 static int runKarman()
 {
     FluidParams p = makeKarmanParams();
-    int totalSteps = std::max(0, envInt("KARMAN_STEPS", 6400));
-    std::filesystem::path outDir = envString("KARMAN_OUT_DIR", "outputs");
+    p.nx = std::max(1, envInt("KARMAN_NX", p.nx));
+    p.ny = std::max(1, envInt("KARMAN_NY", p.ny));
+    p.N = p.ny;
+    p.karman_U = envFloat("KARMAN_U", p.karman_U);
+    p.visc = envFloat("KARMAN_NU", p.visc);
+    float targetRe = envFloat("KARMAN_RE", 0.0f);
+    if (targetRe > 0.0f)
+        p.visc = p.karman_U * 2.0f * p.karman_radius / targetRe;
+    p.dt = envFloat("KARMAN_DT", p.dt);
+    p.karman_perturb = envFloat("KARMAN_PERTURB", p.karman_perturb);
+    p.karman_wake_seed = envFloat("KARMAN_WAKE_SEED", p.karman_wake_seed);
+    p.karman_wake_seed_duration = envFloat("KARMAN_WAKE_SEED_DURATION", p.karman_wake_seed_duration);
+    p.karman_vorticity_confinement = envFloat("KARMAN_VORTICITY_CONFINEMENT", p.karman_vorticity_confinement);
+    p.iters = std::max(1, envInt("KARMAN_ITERS", p.iters));
+    float maxCfl = envFloat("KARMAN_MAX_CFL", 0.28f);
+    if (!envPresent("KARMAN_DT") && maxCfl > 0.0f)
+        p.dt = std::min(p.dt, cflLimitedDt(p, maxCfl));
+    float targetTime = envFloat("KARMAN_T", 24.0f);
+    int totalSteps = envPresent("KARMAN_STEPS")
+                         ? std::max(0, envInt("KARMAN_STEPS", 6400))
+                         : std::max(0, (int)std::ceil(targetTime / std::max(p.dt, 1.0e-9f)));
+    std::filesystem::path outRoot = envString("KARMAN_OUT_DIR", "outputs");
+    std::filesystem::path outDir = outRoot / runFolderName(p);
     bool writeFrames = envBool("KARMAN_WRITE_FRAMES", false);
     float frameDt = envFloat("KARMAN_FRAME_DT", 0.05f);
     float omegaScale = envFloat("KARMAN_OMEGA_SCALE", 0.18f);
@@ -420,9 +555,13 @@ static int runKarman()
                  fluidWidth(p), fluidHeight(p),
                  p.domain_xmin, p.domain_xmax, p.domain_ymin, p.domain_ymax);
     std::fprintf(stderr,
-                 "[karman] steps=%d, dt=%.5f, T=%.3f, frame_dt=%.3f, Re=%.1f, U=%.3f, nu=%.6f, r=%.3f\n",
+                 "[karman] steps=%d, dt=%.6f, T=%.3f, frame_dt=%.3f, CFL=%.3f, Re=%.1f, U=%.3f, nu=%.6f, r=%.3f, iters=%d\n",
                  totalSteps, p.dt, totalSteps * p.dt, stepsPerFrame * p.dt,
-                 reynoldsNumber(p), p.karman_U, p.visc, p.karman_radius);
+                 advectiveCfl(p), reynoldsNumber(p), p.karman_U, p.visc, p.karman_radius, p.iters);
+    std::fprintf(stderr,
+                 "[karman] perturb=%.4f, wake_seed=%.4f, wake_seed_duration=%.3f, vorticity_confinement=%.3f\n",
+                 p.karman_perturb, p.karman_wake_seed, p.karman_wake_seed_duration,
+                 p.karman_vorticity_confinement);
 
     std::filesystem::create_directories(outDir);
     std::filesystem::path densityFrameDir = outDir / "frames_density";
