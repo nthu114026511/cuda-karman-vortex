@@ -147,3 +147,8 @@ python3 tools/ppm_to_gif.py outputs/frames_vorticity media/karman_vorticity.gif 
 ## Notes
 
 這個整理版只保留 CUDA headless Karman vortex 模擬。不包含 GUI、Web UI、LBM solver、Python reference 或舊 benchmark。
+
+
+## Credits
+
+本專案改寫自 [AndrewBlackwell/cuda-fluids](https://github.com/AndrewBlackwell/cuda-fluids)，原始 Stable Fluids CUDA 實作的著作權屬原作者所有。
